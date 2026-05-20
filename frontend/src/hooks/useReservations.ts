@@ -1,0 +1,57 @@
+import { useState, useEffect, useCallback } from 'react'
+import { v4 as uuidv4 } from 'uuid'
+import { api, ApiError } from '../services/api'
+import type { Reservation } from '../types'
+
+interface UseReservationsResult {
+  reservations: Reservation[]
+  reserve: (itemId: string) => Promise<void>
+  release: (id: string) => Promise<void>
+  conflictItem: string | null
+  clearConflict: () => void
+}
+
+export function useReservations(sessionId: string | null): UseReservationsResult {
+  const [reservations, setReservations] = useState<Reservation[]>([])
+  const [conflictItem, setConflictItem] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!sessionId) return
+    api
+      .listReservations(sessionId)
+      .then(({ reservations }) => setReservations(reservations))
+      .catch(() => {/* non-critical restore */})
+  }, [sessionId])
+
+  const reserve = useCallback(async (itemId: string) => {
+    if (!sessionId) throw new Error('No session')
+    const key = uuidv4()
+    const res = await api.createReservation(sessionId, itemId, key)
+    setReservations((prev) => [...prev, res])
+  }, [sessionId])
+
+  const release = useCallback(async (id: string) => {
+    if (!sessionId) throw new Error('No session')
+    await api.releaseReservation(sessionId, id)
+    setReservations((prev) => prev.filter((r) => r.id !== id))
+  }, [sessionId])
+
+  const handleReserve = useCallback(async (itemId: string) => {
+    try {
+      await reserve(itemId)
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'insufficient_stock') {
+        setConflictItem(itemId)
+      }
+      throw err
+    }
+  }, [reserve])
+
+  return {
+    reservations,
+    reserve: handleReserve,
+    release,
+    conflictItem,
+    clearConflict: () => setConflictItem(null),
+  }
+}
