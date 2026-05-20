@@ -14,6 +14,9 @@ export default function App() {
   const { reservations, reserve, release, removeReservation, conflictItem, clearConflict } = useReservations(sessionId)
 
   const { connected } = useSSE(sessionId, {
+    onConnect: () => {
+      refetch()
+    },
     onInventoryUpdate: () => {
       refetch()
     },

@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
 
 interface UseSSEOptions {
+  onConnect?: () => void
   onInventoryUpdate: (data: string) => void
   onReservationEvent: (type: 'expired' | 'released', data: string) => void
 }
@@ -21,7 +22,10 @@ export function useSSE(sessionId: string | null, options: UseSSEOptions): UseSSE
       withCredentials: false,
     })
 
-    es.onopen = () => setConnected(true)
+    es.onopen = () => {
+      setConnected(true)
+      optionsRef.current.onConnect?.()
+    }
     es.onerror = () => setConnected(false)
 
     es.addEventListener('inventory-updated', (e) => {
