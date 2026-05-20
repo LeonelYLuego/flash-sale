@@ -7,34 +7,22 @@ import { StatusIndicator } from './components/StatusIndicator'
 import { InventoryGrid } from './components/InventoryGrid'
 import { ReservationSidebar } from './components/ReservationSidebar'
 import { ConflictToast } from './components/ConflictToast'
-import type { SSEInventoryUpdatedEvent } from './types'
 
 export default function App() {
   const { sessionId } = useSession()
   const { items, loading, error, refetch } = useInventory(sessionId)
-  const { reservations, reserve, release, conflictItem, clearConflict } = useReservations(sessionId)
+  const { reservations, reserve, release, removeReservation, conflictItem, clearConflict } = useReservations(sessionId)
 
   const { connected } = useSSE(sessionId, {
-    onInventoryUpdate: (data) => {
-      try {
-        const event: SSEInventoryUpdatedEvent = JSON.parse(data)
-        if (event.item_id) {
-          refetch()
-        }
-      } catch {
-        refetch()
-      }
+    onInventoryUpdate: () => {
+      refetch()
     },
     onReservationEvent: (type, data) => {
       try {
         const { reservation_id } = JSON.parse(data)
-        if (type === 'expired' || type === 'released') {
-          // Remove from local state
-          // useReservations handles this via its own SSE integration in full impl
-          // For now refetch items to update stock counts
+        if ((type === 'expired' || type === 'released') && reservation_id) {
+          removeReservation(reservation_id)
           refetch()
-          // Remove expired reservation from sidebar
-          void reservation_id
         }
       } catch {
         refetch()

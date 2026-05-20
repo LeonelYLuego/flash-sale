@@ -7,6 +7,7 @@ interface UseReservationsResult {
   reservations: Reservation[]
   reserve: (itemId: string) => Promise<void>
   release: (id: string) => Promise<void>
+  removeReservation: (id: string) => void
   conflictItem: string | null
   clearConflict: () => void
 }
@@ -23,6 +24,10 @@ export function useReservations(sessionId: string | null): UseReservationsResult
       .catch(() => {/* non-critical restore */})
   }, [sessionId])
 
+  const removeReservation = useCallback((id: string) => {
+    setReservations((prev) => prev.filter((r) => r.id !== id))
+  }, [])
+
   const reserve = useCallback(async (itemId: string) => {
     if (!sessionId) throw new Error('No session')
     const key = uuidv4()
@@ -33,8 +38,8 @@ export function useReservations(sessionId: string | null): UseReservationsResult
   const release = useCallback(async (id: string) => {
     if (!sessionId) throw new Error('No session')
     await api.releaseReservation(sessionId, id)
-    setReservations((prev) => prev.filter((r) => r.id !== id))
-  }, [sessionId])
+    removeReservation(id)
+  }, [sessionId, removeReservation])
 
   const handleReserve = useCallback(async (itemId: string) => {
     try {
@@ -51,6 +56,7 @@ export function useReservations(sessionId: string | null): UseReservationsResult
     reservations,
     reserve: handleReserve,
     release,
+    removeReservation,
     conflictItem,
     clearConflict: () => setConflictItem(null),
   }

@@ -38,3 +38,15 @@ node_modules/
 dist/
 build/
 *.log
+
+# ─── Application Build Artifacts ─────────────────────────────────────────────
+backend/tmp/
+frontend/dist/
+frontend/node_modules/
+backend/server
+__debug_bin
+*.test
+
+# ─── Environment Files ────────────────────────────────────────────────────────
+.env
+# Note: .env.example IS committed (safe defaults, no real secrets)
