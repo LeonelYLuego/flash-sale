@@ -1,0 +1,477 @@
+openapi: "3.1.0"
+info:
+  title: Atomic Inventory API
+  version: "1.0.0"
+  description: |
+    Stock Reservation System API. Allows anonymous sessions to browse inventory
+    and place time-limited (60-second) reservations on items.
+  contact: {}
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+
+tags:
+  - name: sessions
+    description: Anonymous session management
+  - name: items
+    description: Inventory browsing
+  - name: reservations
+    description: Reservation lifecycle (reserve, list, release)
+  - name: events
+    description: Server-Sent Events for real-time inventory updates
+  - name: health
+    description: Service health
+
+paths:
+
+  # ─── Sessions ─────────────────────────────────────────────────────────────
+
+  /api/v1/sessions:
+    post:
+      operationId: createSession
+      tags: [sessions]
+      summary: Create an anonymous session
+      description: |
+        Creates a server-side session record and returns a UUID that the client
+        must persist in `localStorage` and pass as `X-Session-ID` on all
+        subsequent protected requests.
+      responses:
+        "201":
+          description: Session created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  # ─── Items ────────────────────────────────────────────────────────────────
+
+  /api/v1/items:
+    get:
+      operationId: listItems
+      tags: [items]
+      summary: List all inventory items
+      description: |
+        Returns all items with their current available stock
+        (`available = total_stock − reserved_count`).
+      security:
+        - sessionHeader: []
+      responses:
+        "200":
+          description: Inventory list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Item"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  # ─── Reservations ─────────────────────────────────────────────────────────
+
+  /api/v1/reservations:
+    get:
+      operationId: listMyReservations
+      tags: [reservations]
+      summary: List the current session's active reservations
+      description: |
+        Returns all reservations with `status = active` for the authenticated session.
+        Used on page load to restore the reservation state and resume countdowns.
+      security:
+        - sessionHeader: []
+      responses:
+        "200":
+          description: Active reservations for this session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reservations]
+                properties:
+                  reservations:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Reservation"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+    post:
+      operationId: createReservation
+      tags: [reservations]
+      summary: Reserve 1 unit of an item
+      description: |
+        Atomically reserves exactly 1 unit of the specified item for the current session.
+        The reservation expires after 60 seconds if not released manually.
+
+        **Idempotency**: Callers MUST supply a unique `Idempotency-Key` header per logical
+        reservation attempt. Two requests with the same key and same payload return the same
+        reservation without duplicating the stock decrement. Two requests with the same key
+        but different payload return 409 Conflict.
+      security:
+        - sessionHeader: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateReservationRequest"
+      responses:
+        "201":
+          description: Reservation created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reservation"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: |
+            Conflict. Possible causes:
+            - `insufficient_stock`: no available units for this item
+            - `duplicate_active_reservation`: session already holds a reservation for this item
+            - `idempotency_key_conflict`: same key submitted with a different payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/reservations/{id}:
+    delete:
+      operationId: releaseReservation
+      tags: [reservations]
+      summary: Release (cancel) a reservation
+      description: |
+        Releases a reservation and returns the held unit to the available pool.
+        **Idempotent**: calling this endpoint on an already-released or expired reservation
+        returns 200 without modifying stock a second time.
+        Only the session that created the reservation may release it.
+      security:
+        - sessionHeader: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Reservation UUID
+      responses:
+        "200":
+          description: Released (or already released — idempotent no-op)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Forbidden — session does not own this reservation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Reservation not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  # ─── Server-Sent Events ───────────────────────────────────────────────────
+
+  /api/v1/events:
+    get:
+      operationId: subscribeToEvents
+      tags: [events]
+      summary: Subscribe to real-time inventory and reservation events (SSE)
+      description: |
+        Opens a persistent Server-Sent Events stream. The connection delivers two types
+        of events:
+
+        **Global events** (sent to all connected clients):
+        - `inventory-updated`: emitted whenever any item's `available` stock changes.
+          Payload: `{ item_id, available, total_stock }`.
+
+        **Session-scoped events** (sent only to connections with matching `session_id`):
+        - `reservation-expired`: emitted when a reservation TTL fires.
+          Payload: `{ reservation_id, item_id }`.
+        - `reservation-released`: emitted when a reservation is manually released.
+          Payload: `{ reservation_id, item_id }`.
+
+        The browser's native `EventSource` reconnects automatically on disconnect.
+        On reconnect, clients should re-fetch `GET /api/v1/items` to reconcile stock.
+      security:
+        - sessionHeader: []
+      responses:
+        "200":
+          description: SSE stream opened
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  Newline-delimited SSE events. Each event follows the format:
+                  ```
+                  id: <uuid>
+                  event: inventory-updated | reservation-expired | reservation-released
+                  data: <JSON payload>
+
+                  ```
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  # ─── Health ───────────────────────────────────────────────────────────────
+
+  /health:
+    get:
+      operationId: healthCheck
+      tags: [health]
+      summary: Service health check
+      description: |
+        Returns 200 if the service is healthy and the database is reachable.
+        Returns 503 if the database cannot be reached. Used by Docker health checks.
+      responses:
+        "200":
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+# ─── Components ─────────────────────────────────────────────────────────────
+
+components:
+
+  securitySchemes:
+    sessionHeader:
+      type: apiKey
+      in: header
+      name: X-Session-ID
+      description: Server-issued session UUID from POST /api/v1/sessions
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+      description: |
+        Client-generated unique key for this logical reservation attempt.
+        Use a UUID v4. The same key may be safely retried; a different payload
+        with the same key returns 409 Conflict.
+
+  schemas:
+
+    Session:
+      type: object
+      required: [id, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Session UUID — store in localStorage as X-Session-ID
+        created_at:
+          type: string
+          format: date-time
+
+    Item:
+      type: object
+      required: [id, name, total_stock, reserved_count, available]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: Vintage Camera
+        total_stock:
+          type: integer
+          minimum: 0
+          example: 20
+        reserved_count:
+          type: integer
+          minimum: 0
+          example: 6
+        available:
+          type: integer
+          minimum: 0
+          description: total_stock − reserved_count (computed server-side)
+          example: 14
+
+    Reservation:
+      type: object
+      required: [id, item_id, session_id, quantity, status, created_at, expires_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Reservation UUID
+        display_id:
+          type: string
+          description: Human-readable identifier shown in UI (e.g. "#RES-789")
+          example: "#RES-789"
+        item_id:
+          type: string
+          format: uuid
+        item_name:
+          type: string
+          description: Denormalized for UI convenience
+          example: Acoustic Guitar
+        session_id:
+          type: string
+          format: uuid
+        quantity:
+          type: integer
+          enum: [1]
+          description: Always 1 in v1
+        status:
+          type: string
+          enum: [active, released, expired]
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          description: |
+            ISO-8601 timestamp. The frontend computes `remaining = expires_at − now()`
+            to display the countdown and resume it accurately after page refresh.
+
+    CreateReservationRequest:
+      type: object
+      required: [item_id]
+      properties:
+        item_id:
+          type: string
+          format: uuid
+          description: The item to reserve
+
+    ReleaseResponse:
+      type: object
+      required: [reservation_id, released, already_terminal]
+      properties:
+        reservation_id:
+          type: string
+          format: uuid
+        released:
+          type: boolean
+          description: true if stock was returned; false if reservation was already terminal
+        already_terminal:
+          type: boolean
+          description: true if the reservation was already released or expired (idempotent no-op)
+
+    HealthResponse:
+      type: object
+      required: [status, database]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        database:
+          type: string
+          enum: [connected, unreachable]
+        timestamp:
+          type: string
+          format: date-time
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Machine-readable error code
+          example: insufficient_stock
+        message:
+          type: string
+          description: Human-readable description (safe for display; no internals)
+          example: No available units for this item
+        details:
+          type: object
+          description: Optional structured details (e.g. conflicting reservation ID)
+          additionalProperties: true
+
+  responses:
+
+    Unauthorized:
+      description: Missing or invalid X-Session-ID header
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: unauthorized
+            message: A valid X-Session-ID header is required
+
+    UnprocessableEntity:
+      description: Input validation failed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: validation_error
+            message: item_id must be a valid UUID
+
+    TooManyRequests:
+      description: Rate limit exceeded (10 reservation requests per minute per session)
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Seconds until the rate limit window resets
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: rate_limit_exceeded
+            message: Too many requests. Limit is 10 reservation requests per minute.
+
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: internal_error
+            message: An unexpected error occurred
+
+    ServiceUnavailable:
+      description: Database unreachable or service degraded
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: service_unavailable
+            message: Database is temporarily unavailable. Please retry in a moment.
