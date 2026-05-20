@@ -21,6 +21,10 @@ func SessionAuth(svc SessionLookup) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			id := r.Header.Get("X-Session-ID")
 			if id == "" {
+				// EventSource connections cannot send headers; accept query param for SSE
+				id = r.URL.Query().Get("session_id")
+			}
+			if id == "" {
 				writeError(w, http.StatusUnauthorized, "unauthorized", "A valid X-Session-ID header is required")
 				return
 			}

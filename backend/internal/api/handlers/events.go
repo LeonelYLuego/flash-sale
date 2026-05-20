@@ -21,7 +21,13 @@ func SSEEvents(b BroadcasterIface) http.HandlerFunc {
 			return
 		}
 
+		// SSE connections from browsers cannot set custom headers.
+		// Session ID is passed as query param and also injected into context by middleware.
 		sessionID := middleware.SessionIDFromContext(r.Context())
+		if sessionID == "" {
+			sessionID = r.URL.Query().Get("session_id")
+		}
+
 		client := b.Register(sessionID)
 		defer b.Unregister(client)
 
