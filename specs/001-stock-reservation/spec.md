@@ -15,28 +15,37 @@ for a limited window"
 
 ### User Story 1 — Browse Inventory Dashboard (Priority: P1)
 
-A visitor opens the application for the first time. They are assigned an anonymous session
-(UUID stored in localStorage). They see a list of available items with each item's name,
-total stock, and how many units are currently available. They can immediately understand
-which items are available without logging in.
+A visitor opens the application ("Atomic Inventory") for the first time. They are assigned
+an anonymous session (UUID stored in localStorage). The screen is divided into two panels:
+a left "Available Inventory" section showing items as a card grid, and a right "Your
+Reservations" sidebar. The header shows the app title, a live SSE connection indicator
+("Status: ● Live"), and a manual Refresh button. Each item card shows a circular avatar
+(first letter of item name), the item name, a "Total Stock Meter" progress bar, the
+available/total count with a percentage, and a "Reserve Item" action button. Items with
+zero stock show an "Out of Stock" button in a disabled state.
 
 **Why this priority**: Without a working inventory view, no other user story is accessible.
 This is the entry point for all interactions.
 
 **Independent Test**: Load the application in a browser with no prior state. Verify that a
-list of items is displayed showing name, total stock, and available stock. Verify that a
+card grid of items is displayed, each card showing name, progress bar, available/total count,
+and a Reserve Item button. Verify the header shows "Status: ● Live". Verify that a
 session ID (UUID) is assigned and stored in localStorage.
 
 **Acceptance Scenarios**:
 
 1. **Given** a new visitor opens the app, **When** the page loads, **Then** a session UUID
-   is created and stored in localStorage, and a list of inventory items is displayed showing
-   name, total stock, and available units (total − reserved) for each item.
-2. **Given** an item has 5 total units and 2 are reserved, **When** the inventory list
-   renders, **Then** the item shows "Available: 3" and "Total: 5".
-3. **Given** the server is unreachable, **When** the page loads, **Then** a user-friendly
+   is created and stored in localStorage, and items are displayed as a card grid showing
+   each item's circular avatar, name, "Total Stock Meter" progress bar, available/total count
+   with percentage, and action button.
+2. **Given** an item has 5 total units and 2 are reserved, **When** the inventory card
+   renders, **Then** it shows "3 / 5 Available" with a progress bar at 60% fill and a
+   "Reserve Item" button.
+3. **Given** an item has 0 available units, **When** its card renders, **Then** the action
+   button shows "Out of Stock" and is disabled (non-clickable).
+4. **Given** the server is unreachable, **When** the page loads, **Then** a user-friendly
    error state is displayed without crashing the application.
-4. **Given** a user has an active reservation and refreshes the page, **When** the app
+5. **Given** a user has an active reservation and refreshes the page, **When** the app
    reloads, **Then** the reservation is restored from the server and the countdown resumes
    from the actual remaining time (e.g., if 37 s remain, the timer starts at 37 s, not 60 s).
 
@@ -44,27 +53,29 @@ session ID (UUID) is assigned and stored in localStorage.
 
 ### User Story 2 — Reserve Items (Priority: P1)
 
-A user selects an item they wish to hold, enters the number of units (1–10), and submits a
-reservation. The system atomically decrements available stock, creates a 60-second TTL
-reservation, and returns the reservation details. The user immediately sees a live countdown
-timer. If the item is taken by someone else between the user looking and clicking, a clear
-conflict message is shown.
+A user clicks "Reserve Item" on an item card. The system instantly reserves exactly 1 unit,
+atomically decrements available stock, creates a 60-second TTL reservation, and returns the
+reservation details. The user immediately sees a live countdown timer in the "Your
+Reservations" sidebar. If the item is taken by someone else between the user looking and
+clicking, a clear "Item Taken" toast is shown.
 
 **Why this priority**: Reservation is the core value proposition of the system.
 
-**Independent Test**: Submit a reservation for an item with sufficient stock. Verify that
-available stock decreases by the reserved quantity, a countdown timer starts at 60 s, and
-the reservation appears in the user's active reservations list.
+**Independent Test**: Click "Reserve Item" on an item with available stock. Verify that
+available stock decreases by 1, a 60-second countdown timer appears in the reservations
+sidebar showing "1 Unit Held", and the reservation is assigned a `#RES-NNN` ID.
 
 **Acceptance Scenarios**:
 
-1. **Given** an item has 8 available units, **When** a user reserves 3 units with a valid
-   Idempotency-Key, **Then** available stock drops to 5, a reservation record is created,
-   a 60-second countdown timer is shown, and the reservation ID is returned.
+1. **Given** an item has 8 available units, **When** a user clicks "Reserve Item" with a
+   valid Idempotency-Key, **Then** available stock drops to 7, a reservation record is
+   created with quantity = 1, a 60-second countdown timer is shown in the sidebar as
+   "1 Unit Held", and the reservation ID is returned in `#RES-NNN` format.
 2. **Given** two users simultaneously try to reserve the last 2 units of an item with
    10 units available where 9 are already reserved, **When** both requests arrive
-   concurrently, **Then** exactly one succeeds and the other receives a conflict error;
-   stock never goes below zero.
+   concurrently, **Then** exactly one succeeds and the other sees a top-center red toast
+   notification with the title "Item Taken" and the message "Sorry, the [Item Name] was
+   just reserved by another user."; stock never goes below zero.
 3. **Given** a user sends the same POST /reservations with the same Idempotency-Key twice,
    **When** both requests are processed, **Then** only one reservation is created; stock
    is decremented only once; both responses return the same reservation ID.
@@ -74,8 +85,9 @@ the reservation appears in the user's active reservations list.
 5. **Given** a user already has an active reservation for item X, **When** they try to
    create a second reservation for item X, **Then** the request is rejected with a clear
    message asking them to confirm or release the existing reservation first.
-6. **Given** a user tries to reserve 11 units of an item, **When** the request is
-   submitted, **Then** it is rejected with a validation error explaining the 10-unit cap.
+6. **Given** a reservation POST arrives with a quantity other than 1, **When** the server
+   processes it, **Then** it is rejected with a 422 Unprocessable Entity explaining that
+   only 1 unit per reservation is permitted.
 
 ---
 
@@ -129,9 +141,9 @@ stock is returned.
 
 **Acceptance Scenarios**:
 
-1. **Given** a user has an active reservation for 3 units, **When** they click Release,
-   **Then** the reservation is cancelled, available stock increases by 3, and the
-   reservation disappears from their view.
+1. **Given** a user has an active reservation ("1 Unit Held"), **When** they click Release,
+   **Then** the reservation is released, available stock increases by 1, and the reservation
+   card disappears from the "Your Reservations" sidebar.
 2. **Given** an already-released (or expired) reservation ID, **When** DELETE /reservations/:id
    is called, **Then** the response is success (200 or 204) and stock is not incremented again.
 3. **Given** a user from session A tries to release a reservation created by session B,
@@ -141,7 +153,7 @@ stock is returned.
 
 ### Edge Cases
 
-- What happens when a user tries to reserve 0 units? → Rejected with a validation error.
+- What happens when an API request arrives with quantity ≠ 1? → Rejected with 422 Unprocessable Entity; the "Reserve Item" button never sends a quantity — it is always 1.
 - What happens when an item has 0 available units? → Reserve button is disabled in the UI;
   API returns 409 Conflict if called directly.
 - What happens when the SSE connection drops mid-session? → The browser reconnects
@@ -159,13 +171,19 @@ stock is returned.
 
 ### Functional Requirements
 
-- **FR-001**: The system MUST display all inventory items with their name, total stock, and
-  available stock (total − currently reserved) on the main page.
+- **FR-001**: The application is titled "Atomic Inventory." The main page MUST use a
+  two-panel layout: a left panel ("Available Inventory") displaying all items as a
+  responsive 3-column card grid, and a right sidebar ("Your Reservations") showing the
+  current session's active reservations. The header MUST display the app title, a live SSE
+  connection status indicator ("Status: ● Live" with a green dot when connected), and a
+  manual "Refresh" button.
 - **FR-002**: The system MUST create a UUID session record server-side on the client's first
   API call, return the UUID in the response, and persist it client-side in localStorage.
   The server MUST reject any session_id it has not itself issued. No user account or login
   is required.
-- **FR-003**: Users MUST be able to reserve 1–10 units of a single item per request.
+- **FR-003**: Each reservation MUST hold exactly 1 unit of an item. The "Reserve Item"
+  button triggers an immediate 1-unit reservation with no quantity prompt. Requests
+  specifying any quantity other than 1 MUST be rejected with 422 Unprocessable Entity.
 - **FR-004**: A session MUST NOT hold more than one active reservation per item simultaneously.
 - **FR-005**: The system MUST atomically prevent over-reservation; available stock MUST NOT
   go below zero under any concurrent load scenario.
@@ -199,16 +217,31 @@ stock is returned.
   errors, conflict, server errors).
 - **FR-015**: The system MUST expose a versioned OpenAPI contract describing all REST
   endpoints, request/response schemas, and error codes.
+- **FR-016**: Each inventory item MUST be displayed as a card containing: (a) a circular
+  avatar showing the item name's first letter on a dark background; (b) the item name in
+  bold; (c) a "Total Stock Meter" label above a horizontal progress bar filled proportionally
+  to available/total stock; (d) an "X / Y Available" label and percentage; (e) a "Reserve
+  Item" action button, or an "Out of Stock" button in a disabled state when available = 0.
+- **FR-017**: Each active reservation in the "Your Reservations" sidebar MUST be displayed
+  as a card containing: (a) item name in bold; (b) reservation identifier in `#RES-NNN`
+  format (right-aligned); (c) a "Countdown" label above the remaining time in `MM:SS`
+  format; (d) the number of units held ("N Unit Held"); (e) a "Release" button.
+- **FR-018**: The countdown timer MUST use color to communicate urgency: amber/orange when
+  more than 10 seconds remain; red when 10 seconds or fewer remain.
+- **FR-019**: When a reservation attempt fails due to a concurrent conflict, the UI MUST
+  display a top-center red toast notification with the title "Item Taken" and the message
+  "Sorry, the [Item Name] was just reserved by another user."
 
 ### Key Entities
 
 - **Item**: Represents a product in the inventory. Attributes: unique ID, name, total stock,
   current reserved count. Derived: available stock = total − reserved.
-- **Reservation**: Represents a hold on N units of an Item by a Session. Attributes: unique
-  ID, item reference, session ID, quantity, creation timestamp, expiry timestamp
-  (`expires_at` = creation + 60 s), status (active | released | expired). The `expires_at`
-  field MUST be returned in all reservation responses so clients can compute the accurate
-  remaining TTL at any point, including after a page refresh.
+- **Reservation**: Represents a hold on exactly 1 unit of an Item by a Session. Attributes:
+  unique ID (displayed as `#RES-NNN`), item reference, session ID, quantity (always 1),
+  creation timestamp, expiry timestamp (`expires_at` = creation + 60 s), status
+  (active | released | expired). The `expires_at` field MUST be returned in all reservation
+  responses so clients can compute the accurate remaining TTL at any point, including after
+  a page refresh.
 - **Session**: An anonymous client identity created server-side on first contact. Attributes:
   UUID session ID (server-generated and stored; returned to client for localStorage
   persistence), creation time. The server MUST NOT accept a session_id it has not issued.
@@ -270,3 +303,5 @@ stock is returned.
 - Q: When a user refreshes the page, how should active reservations and their timers behave? → A: Restore with accurate remaining time — on load the app fetches active reservations; each reservation includes `expires_at`; the countdown resumes from actual time remaining. FR-011 updated; `expires_at` added as a mandatory field on the Reservation entity; acceptance scenario 4 added to US1.
 - Q: How long should idempotency records be retained? → A: 7 days — maximum safety window covering all realistic retry scenarios. IdempotencyRecord entity and FR-007 updated with the 7-day retention rule.
 - Q: When the same session is open in two browser tabs, how should reservation state be reflected across tabs? → A: Shared session state with session-scoped SSE — both tabs fetch active reservations on load; SSE broadcasts global `inventory-updated` events to all clients; session-scoped `reservation-expired` / `reservation-released` events are delivered only to connections presenting the matching session_id. FR-013, Session entity, and US3 acceptance scenarios updated.
+- Visual reference provided for the frontend. Encoded: app title "Atomic Inventory"; two-panel layout (card grid left, reservations sidebar right); header with SSE status indicator and Refresh button; item card structure (avatar, name, stock meter progress bar, available/total %, Reserve Item / Out of Stock button); reservation card structure (name, #RES-NNN ID, MM:SS countdown, units held, Release button); countdown color coding (amber > 10 s, red ≤ 10 s); red "Item Taken" toast for conflicts. FR-001 and FR-016–FR-019 added; US1 and US2 scenarios updated.
+- Q: How does a user specify the number of units to reserve? → A: Always 1 unit — "Reserve Item" instantly reserves exactly 1 unit with no quantity prompt. FR-003 updated (quantity fixed at 1, 422 for any other value); Reservation entity updated (quantity always 1); US2 and US4 scenarios simplified; 0-unit edge case reframed as quantity ≠ 1 API guard.
