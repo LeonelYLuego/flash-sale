@@ -61,7 +61,10 @@ export default function App() {
             items={items}
             loading={loading}
             error={error}
-            onReserve={reserve}
+            onReserve={async (itemId) => {
+              await reserve(itemId)
+              refetch()
+            }}
           />
         </div>
         <div className="w-72 shrink-0">
