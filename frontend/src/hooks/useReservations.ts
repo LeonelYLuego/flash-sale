@@ -45,8 +45,15 @@ export function useReservations(sessionId: string | null): UseReservationsResult
     try {
       await reserve(itemId)
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'insufficient_stock') {
-        setConflictItem(itemId)
+      if (err instanceof ApiError) {
+        if (err.code === 'insufficient_stock') {
+          setConflictItem(itemId)
+          return
+        }
+        if (err.code === 'duplicate_active_reservation') {
+          // User already holds this item — second click is a no-op
+          return
+        }
       }
       throw err
     }

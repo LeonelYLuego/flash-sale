@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/flash-sale/backend/internal/domain"
@@ -95,6 +96,10 @@ func (r *ReservationRepo) AtomicReserve(ctx context.Context, sessionID, itemID, 
 		itemID, sessionID,
 	).Scan(&res.ID, &res.ItemID, &res.SessionID, &res.Quantity, &res.Status, &res.CreatedAt, &res.ExpiresAt)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return nil, domain.ErrDuplicateActiveReservation
+		}
 		return nil, fmt.Errorf("insert reservation: %w", err)
 	}
 	res.ItemName = updatedItem.name
