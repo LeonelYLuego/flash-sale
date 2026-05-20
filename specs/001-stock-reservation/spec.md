@@ -36,6 +36,9 @@ session ID (UUID) is assigned and stored in localStorage.
    renders, **Then** the item shows "Available: 3" and "Total: 5".
 3. **Given** the server is unreachable, **When** the page loads, **Then** a user-friendly
    error state is displayed without crashing the application.
+4. **Given** a user has an active reservation and refreshes the page, **When** the app
+   reloads, **Then** the reservation is restored from the server and the countdown resumes
+   from the actual remaining time (e.g., if 37 s remain, the timer starts at 37 s, not 60 s).
 
 ---
 
@@ -101,6 +104,11 @@ stock updates without a manual refresh.
 3. **Given** the frontend countdown reaches 0, **When** the optimistic TTL fires, **Then**
    the reservation is removed from the UI immediately; the server-side expiry event
    confirms the removal when it arrives.
+4. **Given** the same session is open in two browser tabs, **When** a reservation is created
+   in Tab 1, **Then** Tab 2 shows the reservation and its accurate countdown on next load;
+   both tabs receive the global `inventory-updated` SSE event; only connections presenting
+   that session_id receive the session-scoped `reservation-expired` or `reservation-released`
+   events.
 
 ---
 
@@ -136,9 +144,9 @@ stock is returned.
 - What happens when a user tries to reserve 0 units? → Rejected with a validation error.
 - What happens when an item has 0 available units? → Reserve button is disabled in the UI;
   API returns 409 Conflict if called directly.
-- What happens when the WebSocket/SSE connection drops mid-session? → The client reconnects
-  automatically; during the gap, the optimistic countdown continues locally; on reconnect,
-  the client reconciles with server state.
+- What happens when the SSE connection drops mid-session? → The browser reconnects
+  automatically (native SSE reconnect); during the gap, the optimistic countdown continues
+  locally; on reconnect, the client reconciles available stock with the server state.
 - What happens if the server clock and client clock are out of sync? → The server is
   authoritative for TTL; the client countdown is optimistic and may be off by a few seconds;
   server push corrects discrepancies on expiry.
@@ -153,8 +161,10 @@ stock is returned.
 
 - **FR-001**: The system MUST display all inventory items with their name, total stock, and
   available stock (total − currently reserved) on the main page.
-- **FR-002**: The system MUST assign a UUID session ID to each new client and persist it in
-  localStorage; no user account or login is required.
+- **FR-002**: The system MUST create a UUID session record server-side on the client's first
+  API call, return the UUID in the response, and persist it client-side in localStorage.
+  The server MUST reject any session_id it has not itself issued. No user account or login
+  is required.
 - **FR-003**: Users MUST be able to reserve 1–10 units of a single item per request.
 - **FR-004**: A session MUST NOT hold more than one active reservation per item simultaneously.
 - **FR-005**: The system MUST atomically prevent over-reservation; available stock MUST NOT
@@ -163,18 +173,27 @@ stock is returned.
   released manually, returning the reserved units to the available pool.
 - **FR-007**: POST /reservations MUST accept an `Idempotency-Key` header; duplicate requests
   with the same key and same payload MUST return the same reservation without side effects.
+  Idempotency records MUST be retained for 7 days; a request arriving after 7 days with
+  a previously used key MUST be treated as a new request.
 - **FR-008**: Duplicate requests with the same `Idempotency-Key` but different payload MUST
   be rejected with a 409 Conflict and a descriptive error.
 - **FR-009**: DELETE /reservations/:id MUST be idempotent; repeated calls MUST NOT return
   stock more than once.
 - **FR-010**: Cross-session release MUST be forbidden; only the session that created a
   reservation may release it.
-- **FR-011**: The UI MUST display a live countdown timer (60 → 0 seconds) for each active
-  reservation immediately after creation.
+- **FR-011**: The UI MUST display a live countdown timer for each active reservation
+  immediately after creation. On page load or refresh, active reservations MUST be fetched
+  from the server and the countdown MUST resume from the actual remaining TTL (derived from
+  the reservation's `expires_at` timestamp), not restarted from 60 seconds.
 - **FR-012**: The UI MUST automatically remove expired reservations and update available
   stock without requiring a page reload.
-- **FR-013**: The server MUST push real-time expiry events via WebSocket or SSE so that all
-  connected sessions reflect updated stock when any reservation expires.
+- **FR-013**: The server MUST push real-time inventory events via SSE (Server-Sent Events)
+  using two event scopes:
+  - **Global stock events** (`inventory-updated`): broadcast to all connected clients
+    whenever available stock for any item changes (reservation created, released, or expired).
+  - **Session reservation events** (`reservation-expired`, `reservation-released`): delivered
+    only to SSE connections that present a valid session_id matching the reservation owner.
+  The SSE endpoint MUST be included in the OpenAPI contract.
 - **FR-014**: The UI MUST show loading states during in-flight requests and display
   user-friendly error messages for all failure scenarios (insufficient stock, validation
   errors, conflict, server errors).
@@ -186,13 +205,19 @@ stock is returned.
 - **Item**: Represents a product in the inventory. Attributes: unique ID, name, total stock,
   current reserved count. Derived: available stock = total − reserved.
 - **Reservation**: Represents a hold on N units of an Item by a Session. Attributes: unique
-  ID, item reference, session ID, quantity, creation timestamp, expiry timestamp (creation
-  + 60 s), status (active | released | expired).
-- **Session**: An anonymous client identity. Attributes: UUID session ID (client-generated,
-  server-validated), creation time. A session may hold at most one active reservation
-  per item.
+  ID, item reference, session ID, quantity, creation timestamp, expiry timestamp
+  (`expires_at` = creation + 60 s), status (active | released | expired). The `expires_at`
+  field MUST be returned in all reservation responses so clients can compute the accurate
+  remaining TTL at any point, including after a page refresh.
+- **Session**: An anonymous client identity created server-side on first contact. Attributes:
+  UUID session ID (server-generated and stored; returned to client for localStorage
+  persistence), creation time. The server MUST NOT accept a session_id it has not issued.
+  A session may hold at most one active reservation per item. Because localStorage is
+  shared across tabs of the same origin, multiple tabs share the same session; active
+  reservations are fetched on each tab load so all tabs reflect consistent state.
 - **IdempotencyRecord**: Links an Idempotency-Key to its first-seen payload hash and the
-  resulting reservation ID, enabling safe replay detection.
+  resulting reservation ID, enabling safe replay detection. Records MUST be retained for
+  exactly 7 days from creation, then may be garbage-collected.
 
 ---
 
@@ -222,13 +247,26 @@ stock is returned.
 ## Assumptions
 
 - Items are pre-loaded in the system; item creation/management is out of scope for this feature.
+- Session lifecycle management (expiry of inactive sessions, session cleanup) is out of scope for v1; sessions are retained indefinitely.
 - "Confirmed" state (i.e., completing a purchase after reservation) is out of scope; the
   system only models reserve and release within the 60-second window.
 - The system targets a single-region deployment; global consistency and geo-distributed
   scenarios are out of scope for v1.
-- WebSocket or SSE infrastructure is available and accessible from the frontend; the exact
-  protocol is an implementation decision resolved during planning.
+- SSE (Server-Sent Events) is the chosen real-time protocol; SSE infrastructure must be
+  available and accessible from the frontend. The SSE connection is server-to-client only.
 - Concurrent load handling relies on the persistence layer's atomic operations (e.g.,
   compare-and-swap or optimistic locking); the specific mechanism is an implementation choice.
 - Mobile responsiveness is a nice-to-have; the primary target is desktop browsers.
 - The 60-second TTL is fixed and not configurable per-item for v1.
+
+---
+
+## Clarifications
+
+### Session 2026-05-19
+
+- Q: How does the server validate session ownership to enforce FR-010 (cross-session release protection)? → A: Server-generated sessions — the server creates and stores the session UUID on the client's first API call, returns it to the client, and rejects any session_id it has not itself issued. FR-002 and the Session entity updated accordingly.
+- Q: Should the real-time push channel use WebSocket or SSE? → A: SSE (Server-Sent Events) — server-to-client only, native browser reconnect, HTTP/2 compatible. FR-013 and Assumptions updated; "WebSocket/SSE" references normalized to "SSE" throughout.
+- Q: When a user refreshes the page, how should active reservations and their timers behave? → A: Restore with accurate remaining time — on load the app fetches active reservations; each reservation includes `expires_at`; the countdown resumes from actual time remaining. FR-011 updated; `expires_at` added as a mandatory field on the Reservation entity; acceptance scenario 4 added to US1.
+- Q: How long should idempotency records be retained? → A: 7 days — maximum safety window covering all realistic retry scenarios. IdempotencyRecord entity and FR-007 updated with the 7-day retention rule.
+- Q: When the same session is open in two browser tabs, how should reservation state be reflected across tabs? → A: Shared session state with session-scoped SSE — both tabs fetch active reservations on load; SSE broadcasts global `inventory-updated` events to all clients; session-scoped `reservation-expired` / `reservation-released` events are delivered only to connections presenting the matching session_id. FR-013, Session entity, and US3 acceptance scenarios updated.
